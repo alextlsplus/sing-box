@@ -1,0 +1,198 @@
+name: Build x64 (fork)
+
+# Builds the sing-box command line program for Windows x64 and Linux x64 the
+# same way the upstream release workflow does, and publishes the result as the
+# rolling "latest-<branch>" release of this fork.
+
+on:
+  push:
+    branches:
+      - stable
+      - testing
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.os }}-amd64
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - windows
+          - linux
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5
+        with:
+          fetch-depth: 500
+      - name: Restore release tag
+        # The version comes from `git describe --tags`. Forks do not carry
+        # the release tags, so restore the nearest upstream one.
+        run: |-
+          set -euo pipefail
+          declare -A tag_by_commit
+          while IFS=$'\t' read -r commit reference; do
+            name=${reference#refs/tags/}
+            if [[ $name == *'^{}' ]]; then
+              tag_by_commit[$commit]=${name%'^{}'}
+            elif [[ -z ${tag_by_commit[$commit]:-} ]]; then
+              tag_by_commit[$commit]=$name
+            fi
+          done < <(git ls-remote --tags https://github.com/SagerNet/sing-box)
+          found=
+          for commit in $(git rev-list HEAD); do
+            if [[ -n ${tag_by_commit[$commit]:-} ]]; then
+              git tag -f "${tag_by_commit[$commit]}" "$commit"
+              found=1
+              break
+            fi
+          done
+          if [[ -z $found ]]; then
+            echo "::error::no upstream release tag found in the last 500 commits"
+            exit 1
+          fi
+          git describe --tags
+      - name: Read Go version
+        # Use the Go version the upstream release workflow of this branch uses.
+        id: go
+        run: |-
+          set -euo pipefail
+          version=$(grep -m1 -oE 'go-version: [0-9.]+' .github/workflows/build.yml | cut -d' ' -f2)
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ steps.go.outputs.version }}
+          cache: false
+      - name: Cache Go modules
+        uses: actions/cache@v4
+        with:
+          path: ~/go/pkg/mod
+          key: go-mod-x64-${{ hashFiles('go.sum') }}
+          restore-keys: go-mod-x64-
+      - name: Read version
+        id: version
+        run: |-
+          set -euo pipefail
+          version=$(go run ./cmd/internal/read_tag)
+          if [[ -z $version || $version == unknown ]]; then
+            echo "::error::could not determine the version"
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+      - name: Build
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.os }}
+          GOARCH: amd64
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |-
+          set -euo pipefail
+          if [[ $GOOS == windows ]]; then
+            tags=$(cat release/DEFAULT_BUILD_TAGS_WINDOWS)
+            output=dist/sing-box.exe
+          else
+            tags="$(cat release/DEFAULT_BUILD_TAGS),with_purego"
+            output=dist/sing-box
+          fi
+          mkdir -p dist
+          go build -v -trimpath -o "$output" -tags "$tags" \
+            -ldflags "-X 'github.com/sagernet/sing-box/constant.Version=${VERSION}' $(cat release/LDFLAGS) -s -w -buildid=" \
+            ./cmd/sing-box
+      - name: Check the Linux binary runs
+        if: matrix.os == 'linux'
+        run: ./dist/sing-box version
+      - name: Extract libcronet
+        run: |-
+          set -euo pipefail
+          if [[ ${{ matrix.os }} == windows ]]; then
+            library=lib/windows_amd64/libcronet.dll
+          else
+            library=lib/linux_amd64/libcronet.so
+          fi
+          repository="$RUNNER_TEMP/cronet-go-lib"
+          git init -q "$repository"
+          git -C "$repository" remote add origin https://github.com/sagernet/cronet-go.git
+          git -C "$repository" sparse-checkout set --no-cone "/$library"
+          git -C "$repository" fetch --depth=1 --filter=blob:none origin "$(cat .github/CRONET_GO_VERSION)"
+          git -C "$repository" checkout -q FETCH_HEAD
+          cp "$repository/$library" dist/
+      - name: Archive
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |-
+          set -euo pipefail
+          name="sing-box-${VERSION}-${{ matrix.os }}-amd64"
+          mkdir -p "archive/$name" upload
+          cp LICENSE dist/* "archive/$name/"
+          cd archive
+          if [[ ${{ matrix.os }} == windows ]]; then
+            zip -qr "../upload/$name.zip" "$name"
+          else
+            tar -czf "../upload/$name.tar.gz" "$name"
+          fi
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.os }}-amd64
+          path: upload
+          if-no-files-found: error
+
+  release:
+    name: Publish latest-${{ github.ref_name }} release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download archives
+        uses: actions/download-artifact@v4
+        with:
+          path: upload
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |-
+          set -euo pipefail
+          cd upload
+          sha256sum sing-box-* > SHA256SUMS.txt
+          {
+            echo "自动编译：\`${BRANCH}\` 分支 \`${GITHUB_SHA::7}\`，版本 \`${VERSION}\`。"
+            echo
+            echo "- Windows x64：解压 zip，\`sing-box.exe\` 和 \`libcronet.dll\` 要放在同一个目录。"
+            echo "- Linux x64：解压 tar.gz，\`sing-box\` 和 \`libcronet.so\` 要放在同一个目录。"
+            echo
+            echo '```'
+            cat SHA256SUMS.txt
+            echo '```'
+          } > notes.md
+          tag="latest-${BRANCH}"
+          gh release delete "$tag" --cleanup-tag --yes 2>/dev/null || true
+          if [[ $BRANCH == stable ]]; then
+            channel=(--latest)
+          else
+            channel=(--prerelease --latest=false)
+          fi
+          gh release create "$tag" sing-box-* SHA256SUMS.txt \
+            --target "$GITHUB_SHA" \
+            --title "sing-box ${VERSION} x64 (${BRANCH})" \
+            --notes-file notes.md \
+            "${channel[@]}"
