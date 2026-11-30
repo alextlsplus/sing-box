@@ -1,8 +1,13 @@
-name: Build x64 (fork)
+name: Build x64 + Android (fork)
 
-# Builds the sing-box command line program for Windows x64 and Linux x64 the
-# same way the upstream release workflow does, and publishes the result as the
-# rolling "latest-<branch>" release of this fork.
+# Builds the sing-box command line program for Windows x64 and Linux x64 and
+# the Android client (SFA) for arm64-v8a the same way the upstream release
+# workflow does, and publishes them as the rolling "latest-<branch>" release
+# of this fork.
+#
+# The APK is signed with this fork's own key, .github/fork/android-release.keystore,
+# whose password is the ANDROID_KEYSTORE_PASSWORD secret. Android only accepts
+# an update signed with the same key, so keep both.
 
 on:
   push:
@@ -40,32 +45,7 @@ jobs:
         with:
           fetch-depth: 500
       - name: Restore release tag
-        # The version comes from `git describe --tags`. Forks do not carry
-        # the release tags, so restore the nearest upstream one.
-        run: |-
-          set -euo pipefail
-          declare -A tag_by_commit
-          while IFS=$'\t' read -r commit reference; do
-            name=${reference#refs/tags/}
-            if [[ $name == *'^{}' ]]; then
-              tag_by_commit[$commit]=${name%'^{}'}
-            elif [[ -z ${tag_by_commit[$commit]:-} ]]; then
-              tag_by_commit[$commit]=$name
-            fi
-          done < <(git ls-remote --tags https://github.com/SagerNet/sing-box)
-          found=
-          for commit in $(git rev-list HEAD); do
-            if [[ -n ${tag_by_commit[$commit]:-} ]]; then
-              git tag -f "${tag_by_commit[$commit]}" "$commit"
-              found=1
-              break
-            fi
-          done
-          if [[ -z $found ]]; then
-            echo "::error::no upstream release tag found in the last 500 commits"
-            exit 1
-          fi
-          git describe --tags
+        run: bash .github/fork/restore-release-tag.sh
       - name: Read Go version
         # Use the Go version the upstream release workflow of this branch uses.
         id: go
@@ -152,9 +132,123 @@ jobs:
           path: upload
           if-no-files-found: error
 
+  android:
+    name: Build Android arm64-v8a
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check signing password
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |-
+          if [[ -z $ANDROID_KEYSTORE_PASSWORD ]]; then
+            echo "::error::Add the ANDROID_KEYSTORE_PASSWORD repository secret (see the comment at the top of this workflow)."
+            exit 1
+          fi
+      - name: Checkout
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5
+        with:
+          fetch-depth: 500
+      - name: Restore release tag
+        run: bash .github/fork/restore-release-tag.sh
+      - name: Read Go version
+        id: go
+        run: |-
+          set -euo pipefail
+          version=$(grep -m1 -oE 'go-version: [0-9.]+' .github/workflows/build.yml | cut -d' ' -f2)
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ steps.go.outputs.version }}
+          cache: false
+      - name: Cache Go modules
+        uses: actions/cache@v4
+        with:
+          path: ~/go/pkg/mod
+          key: go-mod-android-${{ hashFiles('go.sum') }}
+          restore-keys: go-mod-android-
+      - name: Setup Android NDK
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r28
+      - name: Setup OpenJDK
+        uses: actions/setup-java@03ad4de0992f5dab5e18fcb136590ce7c4a0ac95 # v5.6.0
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Build library
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |-
+          set -euo pipefail
+          make lib_install
+          export PATH="$PATH:$(go env GOPATH)/bin"
+          go run ./cmd/internal/build_libbox -target android -platform android/arm64
+      - name: Checkout Android client
+        # Same client source as the upstream release workflow: the pinned
+        # submodule for stable, the dev branch for testing.
+        run: |-
+          set -euo pipefail
+          git submodule update --init clients/android
+          if [[ ${{ github.ref_name }} == testing ]]; then
+            git -C clients/android fetch origin dev
+            git -C clients/android checkout -q FETCH_HEAD
+          fi
+          git -C clients/android submodule update --init --recursive
+          git -C clients/android log -1 --format='Android client %h %s'
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@3f131e8634966bd73d06cc69884922b02e6faf92 # v6.2.0
+        with:
+          cache-provider: basic
+      - name: Update version
+        run: go run -v ./cmd/internal/update_android_version --ci --nightly
+      - name: Build APK
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |-
+          set -euo pipefail
+          mkdir -p clients/android/app/libs
+          cp libbox.aar libbox-legacy.aar clients/android/app/libs/
+          cp .github/fork/android-release.keystore clients/android/app/release.keystore
+          # Only arm64-v8a is built; skip the other ABI and universal APKs.
+          sed -i 's/include("armeabi-v7a", "arm64-v8a", "x86", "x86_64")/include("arm64-v8a")/; s/isUniversalApk = true/isUniversalApk = false/' clients/android/app/build.gradle.kts
+          LOCAL_PROPERTIES=$(printf 'KEYSTORE_PASS=%s\nALIAS_NAME=sfa\nALIAS_PASS=%s\n' "$ANDROID_KEYSTORE_PASSWORD" "$ANDROID_KEYSTORE_PASSWORD" | base64 -w0)
+          export LOCAL_PROPERTIES
+          cd clients/android
+          ./gradlew --build-cache :app:assembleOtherRelease
+      - name: Check and collect the APK
+        run: |-
+          set -euo pipefail
+          apks=(clients/android/app/build/outputs/apk/other/release/*-arm64-v8a.apk)
+          if [[ ${#apks[@]} -ne 1 || ! -f ${apks[0]} ]]; then
+            echo "::error::expected one arm64-v8a APK"
+            ls -la clients/android/app/build/outputs/apk/other/release/ || true
+            exit 1
+          fi
+          apksigner=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name apksigner -type f | sort -V | tail -1)
+          echo "apksigner: ${apksigner:-not found}"
+          if [[ -n $apksigner ]]; then
+            "$apksigner" verify --verbose --print-certs "${apks[0]}"
+          fi
+          mkdir -p upload
+          cp "${apks[0]}" upload/
+          ls -la upload
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-arm64-v8a
+          path: upload
+          if-no-files-found: error
+
   release:
     name: Publish latest-${{ github.ref_name }} release
-    needs: build
+    needs:
+      - build
+      - android
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -173,12 +267,17 @@ jobs:
         run: |-
           set -euo pipefail
           cd upload
-          sha256sum sing-box-* > SHA256SUMS.txt
+          sha256sum sing-box-* SFA-* > SHA256SUMS.txt 2>/dev/null || sha256sum sing-box-* > SHA256SUMS.txt
           {
             echo "自动编译：\`${BRANCH}\` 分支 \`${GITHUB_SHA::7}\`，版本 \`${VERSION}\`。"
             echo
             echo "- Windows x64：解压 zip，\`sing-box.exe\` 和 \`libcronet.dll\` 要放在同一个目录。"
             echo "- Linux x64：解压 tar.gz，\`sing-box\` 和 \`libcronet.so\` 要放在同一个目录。"
+            if compgen -G 'SFA-*.apk' > /dev/null; then
+              echo "- Android arm64-v8a：\`SFA-*-arm64-v8a.apk\`，用本仓库自己的密钥签名。官方版 SFA 用的是 SagerNet 的密钥，两者不能互相覆盖安装：先在官方版里导出配置，卸载官方版，再安装这个。以后本仓库发布的新版可以直接覆盖安装。"
+            else
+              echo "- Android arm64-v8a：本次没有编译成功，请查看 Actions 里的 Build Android arm64-v8a。"
+            fi
             echo
             echo '```'
             cat SHA256SUMS.txt
@@ -191,8 +290,8 @@ jobs:
           else
             channel=(--prerelease --latest=false)
           fi
-          gh release create "$tag" sing-box-* SHA256SUMS.txt \
+          gh release create "$tag" sing-box-* $(compgen -G 'SFA-*.apk' || true) SHA256SUMS.txt \
             --target "$GITHUB_SHA" \
-            --title "sing-box ${VERSION} x64 (${BRANCH})" \
+            --title "sing-box ${VERSION} x64 + Android (${BRANCH})" \
             --notes-file notes.md \
             "${channel[@]}"
