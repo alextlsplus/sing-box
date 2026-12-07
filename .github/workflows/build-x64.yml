@@ -1,9 +1,13 @@
-name: Build x64 + Android (fork)
+name: Build x64 + Android + Ubuntu (fork)
 
-# Builds the sing-box command line program for Windows x64 and Linux x64 and
-# the Android client (SFA) for arm64-v8a the same way the upstream release
-# workflow does, and publishes them as the rolling "latest-<branch>" release
-# of this fork.
+# Builds, the same way the upstream release workflow does:
+#   - the sing-box command line program for Windows x64 and Linux x64, the
+#     latter also as a Debian/Ubuntu package with the systemd service;
+#   - the Android client (SFA) for arm64-v8a;
+#   - the Linux desktop client (SFL) for x64 as a Debian/Ubuntu package, from
+#     this owner's sing-box-for-desktop fork (stable) or upstream dev (testing).
+# The Linux packages are built and test-installed on Ubuntu 26.04, and
+# everything is published as the rolling "latest-<branch>" release of this fork.
 #
 # The APK is signed with this fork's own key, .github/fork/android-release.keystore,
 # whose password is the ANDROID_KEYSTORE_PASSWORD secret. Android only accepts
@@ -29,7 +33,7 @@ permissions:
 jobs:
   build:
     name: Build ${{ matrix.os }}-amd64
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -125,6 +129,36 @@ jobs:
           else
             tar -czf "../upload/$name.tar.gz" "$name"
           fi
+      - name: Build Debian package
+        if: matrix.os == 'linux'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |-
+          set -euo pipefail
+          sudo gem install --no-document fpm
+          cp .fpm_systemd .fpm
+          # The purego build looks for libcronet.so next to itself and in /usr/lib.
+          fpm -t deb \
+            --name sing-box \
+            -v "${VERSION//-/\~}" \
+            -p "upload/sing-box_${VERSION}_linux_amd64.deb" \
+            --architecture amd64 \
+            dist/sing-box=/usr/bin/sing-box \
+            dist/libcronet.so=/usr/lib/libcronet.so
+          dpkg-deb --info upload/sing-box_*_linux_amd64.deb
+      - name: Check the package installs and runs on Ubuntu 26.04
+        if: matrix.os == 'linux'
+        run: |-
+          set -euo pipefail
+          grep PRETTY_NAME /etc/os-release
+          sudo apt-get install -y ./upload/sing-box_*_linux_amd64.deb
+          sing-box version
+          sudo systemctl start sing-box
+          sleep 3
+          systemctl is-active sing-box
+          sudo journalctl -u sing-box --no-pager | tail -5
+          sudo systemctl stop sing-box
+          sudo apt-get remove -y sing-box
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
@@ -243,11 +277,143 @@ jobs:
           path: upload
           if-no-files-found: error
 
+  linux_client:
+    name: Build Linux desktop client x64
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5
+        with:
+          fetch-depth: 500
+      - name: Restore release tag
+        run: bash .github/fork/restore-release-tag.sh
+      - name: Checkout desktop client
+        # stable: this owner's sing-box-for-desktop fork (upstream main plus
+        # its patches); testing: upstream dev, as the upstream workflow does.
+        run: |-
+          set -euo pipefail
+          git submodule update --init clients/desktop
+          if [[ ${{ github.ref_name }} == testing ]]; then
+            git -C clients/desktop fetch origin dev
+          else
+            git -C clients/desktop fetch "https://github.com/${{ github.repository_owner }}/sing-box-for-desktop.git" main
+          fi
+          git -C clients/desktop checkout -q FETCH_HEAD
+          git -C clients/desktop submodule update --init --recursive
+          git -C clients/desktop log -1 --format='Desktop client %h %s'
+      - name: Read Go version
+        id: go
+        run: |-
+          set -euo pipefail
+          version=$(grep -m1 -oE 'go-version: [0-9.]+' .github/workflows/build.yml | cut -d' ' -f2)
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ steps.go.outputs.version }}
+          cache: false
+      - name: Cache Go modules
+        uses: actions/cache@v4
+        with:
+          path: ~/go/pkg/mod
+          key: go-mod-desktop-linux-${{ hashFiles('go.sum') }}
+          restore-keys: go-mod-desktop-linux-
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.88.0
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+      - name: Cache Wayland menu module
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/git
+            ~/.cargo/registry
+            clients/desktop/bin/wayland-menu-toolchain
+          key: wayland-menu-x86_64-unknown-linux-gnu-${{ hashFiles('clients/desktop/native/wayland-menu/Cargo.lock') }}
+          restore-keys: wayland-menu-x86_64-unknown-linux-gnu-
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          package_json_file: clients/desktop/package.json
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: clients/desktop/package.json
+          cache: pnpm
+          cache-dependency-path: |
+            clients/desktop/pnpm-lock.yaml
+            clients/desktop/dashboard/pnpm-lock.yaml
+      - name: Update version
+        run: go run -v ./cmd/internal/update_desktop_version --ci --nightly
+      - name: Clone cronet-go
+        run: |-
+          set -euo pipefail
+          git init -q ~/cronet-go
+          git -C ~/cronet-go remote add origin https://github.com/sagernet/cronet-go.git
+          git -C ~/cronet-go fetch --depth=1 origin "$(cat .github/CRONET_GO_VERSION)"
+          git -C ~/cronet-go checkout -q FETCH_HEAD
+          git -C ~/cronet-go submodule update --init --recursive --depth=1
+      - name: Regenerate Debian keyring
+        run: |-
+          set -euo pipefail
+          rm -f ~/cronet-go/naiveproxy/src/build/linux/sysroot_scripts/keyring.gpg
+          cd ~/cronet-go
+          GPG_TTY=/dev/null ./naiveproxy/src/build/linux/sysroot_scripts/generate_keyring.sh
+      - name: Download Chromium toolchain
+        run: |-
+          set -euo pipefail
+          cd ~/cronet-go
+          go run ./cmd/build-naive --target=linux/amd64 download-toolchain
+      - name: Set Chromium toolchain environment
+        run: |-
+          set -euo pipefail
+          cd ~/cronet-go
+          go run ./cmd/build-naive --target=linux/amd64 env >> "$GITHUB_ENV"
+      - name: Install package tools
+        run: |-
+          sudo apt-get update || true
+          sudo apt-get install -y libarchive-tools zstd
+      - name: Install dependencies
+        run: pnpm -C clients/desktop install
+      - name: Build
+        env:
+          CGO_ENABLED: "0"
+          GITHUB_TOKEN: ${{ github.token }}
+        run: pnpm -C clients/desktop package:linux -- deb x64
+      - name: Check the package installs on Ubuntu 26.04
+        run: |-
+          set -euo pipefail
+          packages=(clients/desktop/release/SFL-*.deb)
+          if [[ ${#packages[@]} -ne 1 || ! -f ${packages[0]} ]]; then
+            echo "::error::expected one SFL .deb"
+            ls -la clients/desktop/release || true
+            exit 1
+          fi
+          dpkg-deb --info "${packages[0]}"
+          sudo apt-get install -y "./${packages[0]}"
+          dpkg -L sfl | grep -E 'bin/sing-box|sing-box-daemon$|\.desktop$' || true
+          systemctl status sing-box-daemon --no-pager || true
+          sudo apt-get remove -y sfl
+          mkdir -p upload
+          cp "${packages[0]}" upload/
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-desktop-x64
+          path: upload
+          if-no-files-found: error
+
   release:
     name: Publish latest-${{ github.ref_name }} release
     needs:
       - build
       - android
+      - linux_client
     if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
@@ -266,17 +432,29 @@ jobs:
           VERSION: ${{ needs.build.outputs.version }}
         run: |-
           set -euo pipefail
+          shopt -s nullglob
           cd upload
-          sha256sum sing-box-* SFA-* > SHA256SUMS.txt 2>/dev/null || sha256sum sing-box-* > SHA256SUMS.txt
+          files=(sing-box-*.zip sing-box-*.tar.gz sing-box_*.deb SFL-*.deb SFA-*.apk)
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          has() { compgen -G "$1" > /dev/null; }
           {
             echo "自动编译：\`${BRANCH}\` 分支 \`${GITHUB_SHA::7}\`，版本 \`${VERSION}\`。"
             echo
-            echo "- Windows x64：解压 zip，\`sing-box.exe\` 和 \`libcronet.dll\` 要放在同一个目录。"
-            echo "- Linux x64：解压 tar.gz，\`sing-box\` 和 \`libcronet.so\` 要放在同一个目录。"
-            if compgen -G 'SFA-*.apk' > /dev/null; then
-              echo "- Android arm64-v8a：\`SFA-*-arm64-v8a.apk\`，用本仓库自己的密钥签名。官方版 SFA 用的是 SagerNet 的密钥，两者不能互相覆盖安装：先在官方版里导出配置，卸载官方版，再安装这个。以后本仓库发布的新版可以直接覆盖安装。"
+            echo "**Ubuntu Desktop 26.04（x64）**"
+            if has 'SFL-*.deb'; then
+              echo "- 图形界面客户端：\`sudo apt install ./SFL-*-amd64.deb\`，装好后在应用菜单里打开 sing-box。"
             else
-              echo "- Android arm64-v8a：本次没有编译成功，请查看 Actions 里的 Build Android arm64-v8a。"
+              echo "- 图形界面客户端：本次没有编译成功，请查看 Actions 里的 Build Linux desktop client x64。"
+            fi
+            echo "- 命令行版（含 systemd 服务）：\`sudo apt install ./sing-box_*_linux_amd64.deb\`，配置文件是 \`/etc/sing-box/config.json\`，用 \`sudo systemctl enable --now sing-box\` 启动。"
+            echo "- 免安装：解压 \`sing-box-*-linux-amd64.tar.gz\`，\`sing-box\` 和 \`libcronet.so\` 放在同一个目录，直接运行 \`./sing-box run -c config.json\`。"
+            echo
+            echo "**Windows x64**：解压 zip，\`sing-box.exe\` 和 \`libcronet.dll\` 要放在同一个目录。"
+            echo
+            if has 'SFA-*.apk'; then
+              echo "**Android arm64-v8a**：\`SFA-*-arm64-v8a.apk\`，用本仓库自己的密钥签名。官方版 SFA 用的是 SagerNet 的密钥，两者不能互相覆盖安装：先在官方版里导出配置，卸载官方版，再安装这个。以后本仓库发布的新版可以直接覆盖安装。"
+            else
+              echo "**Android arm64-v8a**：本次没有编译成功，请查看 Actions 里的 Build Android arm64-v8a。"
             fi
             echo
             echo '```'
@@ -290,8 +468,8 @@ jobs:
           else
             channel=(--prerelease --latest=false)
           fi
-          gh release create "$tag" sing-box-* $(compgen -G 'SFA-*.apk' || true) SHA256SUMS.txt \
+          gh release create "$tag" "${files[@]}" SHA256SUMS.txt \
             --target "$GITHUB_SHA" \
-            --title "sing-box ${VERSION} x64 + Android (${BRANCH})" \
+            --title "sing-box ${VERSION} (${BRANCH})" \
             --notes-file notes.md \
             "${channel[@]}"
