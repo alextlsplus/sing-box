@@ -14,8 +14,8 @@ require (
 	github.com/opencontainers/image-spec v1.1.0
 	github.com/sagernet/quic-go v0.66.0-sing-box-mod.1.0.20261130042949-65dfae751cb1
 	github.com/sagernet/sing v0.9.7-0.20261227072720-f5a86a59f810
-	github.com/sagernet/sing-ikev2 v0.0.0-20261227151324-1d980324df13
-	github.com/sagernet/sing-openvpn v0.1.1-0.20261215040731-74f4ff0a0eea
+	github.com/sagernet/sing-ikev2 v0.0.0-20261227151324-64e0862d57db
+	github.com/sagernet/sing-openvpn v0.1.1-0.20261217042010-ab47cee6201b
 	github.com/sagernet/sing-quic v0.7.2-0.20261227073503-344d738f208d
 	github.com/sagernet/sing-shadowsocks v0.2.9-0.20261222105445-c2a6315dad87
 	github.com/sagernet/sing-shadowsocks2 v0.2.2-0.20261222105445-5a07ac6276e6
