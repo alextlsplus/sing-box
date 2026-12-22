@@ -20,7 +20,7 @@ require (
 	github.com/sagernet/sing-shadowsocks v0.2.9-0.20261222105445-c2a6315dad87
 	github.com/sagernet/sing-shadowsocks2 v0.2.2-0.20261222105445-5a07ac6276e6
 	github.com/sagernet/sing-sstp v0.0.0-20261221022145-6364445b0f84
-	github.com/sagernet/sing-tailscale v0.0.0-20261227151317-15bde9c49187
+	github.com/sagernet/sing-tailscale v0.0.0-20261227151317-fcad9f8e4640
 	github.com/sagernet/sing-tun v0.9.7-0.20261227132016-43d1c76c9b01
 	github.com/spyzhov/ajson v0.9.4
 	github.com/stretchr/testify v1.12.1
@@ -146,7 +146,7 @@ require (
 	github.com/sagernet/sing-snell v0.0.0-20261222102955-6be4ed9421fb // indirect
 	github.com/sagernet/sing-usbip v0.0.0-20261221003954-546702904739 // indirect
 	github.com/sagernet/sing-vmess v0.2.9-0.20261223024356-cfd88b812f47 // indirect
-	github.com/sagernet/sing-wireguard v0.0.0-20261221114002-7d1ce2770f64 // indirect
+	github.com/sagernet/sing-wireguard v0.0.0-20261224114454-d60b035e83bc // indirect
 	github.com/sagernet/smux v1.5.50-sing-box-mod.1 // indirect
 	github.com/sagernet/ws v0.0.0-20231204124109-acfe8907c854 // indirect
 	github.com/smallstep/pkcs7 v0.1.1 // indirect
