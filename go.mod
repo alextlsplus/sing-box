@@ -51,7 +51,7 @@ require (
 	github.com/sagernet/sing-shadowsocks2 v0.2.2-0.20261222105445-5a07ac6276e6
 	github.com/sagernet/sing-shadowtls v0.2.2-0.20261130041900-48a23e99c5db
 	github.com/sagernet/sing-snell v0.0.0-20261222102955-6be4ed9421fb
-	github.com/sagernet/sing-sstp v0.0.0-20261221022145-6364445b0f84
+	github.com/sagernet/sing-sstp v0.0.0-20261222094048-e0309992b8c5
 	github.com/sagernet/sing-tailscale v0.0.0-20261227151317-fcad9f8e4640
 	github.com/sagernet/sing-tun v0.9.7-0.20261227132016-43d1c76c9b01
 	github.com/sagernet/sing-usbip v0.0.0-20261221003954-546702904739
