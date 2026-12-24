@@ -109,7 +109,7 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		Context: ctx,
 		Options: options.DialerOptions,
 		RemoteIsDomain: common.Any(options.Peers, func(it option.WireGuardPeer) bool {
-			return !M.ParseAddr(it.Address).IsValid()
+			return it.Address != "" && !M.ParseAddr(it.Address).IsValid()
 		}),
 		ResolverOnDetour: true,
 	})
@@ -295,9 +295,10 @@ func (w *Endpoint) newLink(wgDevice *wireguard.Device[struct{}]) *udp.Link[struc
 		},
 	}
 	if w.udpDialer == nil {
-		return udp.NewDetourLink(w.ctx, wgDevice, options, w.outboundDialer)
+		options.UDPDetour = w.outboundDialer
+		return udp.NewLink(w.ctx, wgDevice, options, w.listenPort)
 	}
-	options.Listener = w.udpDialer
+	options.UDPListener = w.udpDialer
 	powerManager := service.FromContext[*powerreport.Manager](w.ctx)
 	if powerManager != nil {
 		recorder := powerManager.Recorder()
@@ -329,11 +330,11 @@ func (w *Endpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		scope.Add(w.close)
 	case adapter.StartStateStart:
 		if w.system && !w.hasDomainPeer {
-			return w.start()
+			return w.start(scope)
 		}
 	case adapter.StartStatePostStart:
 		if !w.system || w.hasDomainPeer {
-			err := w.start()
+			err := w.start(scope)
 			if err != nil {
 				return err
 			}
@@ -349,7 +350,21 @@ func (w *Endpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	return nil
 }
 
-func (w *Endpoint) start() error {
+func (w *Endpoint) start(scope *adapter.Scope) error {
+	if w.udpDialer != nil {
+		finder, monitor, err := w.udpDialer.InterfaceFinder(w.ctx)
+		if err != nil {
+			return err
+		}
+		if finder == w.network.InterfaceFinder() {
+			monitor = nil
+		}
+		unwatch := tun.WatchInterfaces(finder, monitor, func() { w.InterfaceUpdated(scope.Context()) })
+		scope.Add(func() error {
+			unwatch()
+			return nil
+		})
+	}
 	w.suspended.Store(w.onDemand)
 	err := w.device.Start()
 	if err != nil {
